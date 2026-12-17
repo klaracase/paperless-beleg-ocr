@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag to publish (defaults to v<__version__>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: klaracase/paperless-beleg-ocr
+
+jobs:
+  verify:
+    name: Verify Tests and Version Parity
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install poppler-utils and dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          pip install -e ".[dev]"
+
+      - name: Lint and run test suite
+        run: |
+          bash -n post_consume.sh docker-entrypoint.sh setup.sh
+          ruff check .
+          pytest -v
+
+      - name: Resolve release tag and check package version
+        id: version
+        run: |
+          pkg_version="$(python3 -c 'import paperless_beleg_ocr; print(paperless_beleg_ocr.__version__)')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            if [[ "${tag}" != "v${pkg_version}" ]]; then
+              echo "Tag ${tag} does not match paperless_beleg_ocr.__version__ (${pkg_version})" >&2
+              exit 1
+            fi
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v${pkg_version}"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${pkg_version}" >> "${GITHUB_OUTPUT}"
+
+  container:
+    name: Build and Push Multi-Arch GHCR Image
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata and tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}},prefix=v
+            type=semver,pattern={{major}}.{{minor}},prefix=v
+            type=semver,pattern={{major}},prefix=v
+            type=raw,value=${{ needs.verify.outputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test pushed GHCR tag
+        run: |
+          img="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.verify.outputs.tag }}"
+          docker pull "${img}"
+          actual="$(docker run --rm "${img}" --version)"
+          test "${actual}" = "paperless-beleg-ocr ${{ needs.verify.outputs.version }}"
+
+  release:
+    name: Package Release Tarball and Publish GitHub Release
+    needs: [verify, container]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build release tarball and SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          stage="${RUNNER_TEMP}/release-stage/paperless-beleg-ocr-${TAG}"
+          mkdir -p "${stage}/paperless_beleg_ocr"
+          cp LICENSE README.md docker-compose.override.yml docker-compose.demo.yml .env.example pyproject.toml "${stage}/"
+          cp setup.sh post_consume.sh "${stage}/"
+          cp paperless_beleg_ocr/*.py "${stage}/paperless_beleg_ocr/"
+          chmod 0755 "${stage}/setup.sh" "${stage}/post_consume.sh" "${stage}/paperless_beleg_ocr"
+          chmod 0644 "${stage}/paperless_beleg_ocr/"*.py
+          mkdir -p dist
+          tar -czf "dist/paperless-beleg-ocr-${TAG}.tar.gz" -C "${RUNNER_TEMP}/release-stage" "paperless-beleg-ocr-${TAG}"
+          (cd dist && sha256sum "paperless-beleg-ocr-${TAG}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          sed "s/__TAG__/${TAG}/g" <<'EOF' > "${notes_file}"
+          ## paperless-beleg-ocr __TAG__
+
+          100% local, offline German accounting OCR for Paperless-ngx powered by [`klaracase/beleg-ocr-0.8b`](https://huggingface.co/klaracase/beleg-ocr-0.8b) (Apache-2.0, `711 MiB`, CPU-only, zero cloud uploads).
+
+          ### Multi-Arch GHCR Container Image (`linux/amd64`, `linux/arm64`)
+
+          ```bash
+          docker pull ghcr.io/klaracase/paperless-beleg-ocr:__TAG__
+          ```
+
+          - **Zero-clone Paperless-ngx install:** use [`docker-compose.override.yml`](https://github.com/klaracase/paperless-beleg-ocr/blob/__TAG__/docker-compose.override.yml) (`beleg-ocr-init` populates the `beleg_ocr_scripts` volume automatically, zero `git clone`, zero `pip install` inside Paperless).
+          - **Standalone backfill CLI:** run `docker run --rm ghcr.io/klaracase/paperless-beleg-ocr:__TAG__ --backfill --tag inbox --dry-run`.
+          - **Non-git / NAS / bare-metal bundle:** download `paperless-beleg-ocr-__TAG__.tar.gz` below and verify with `sha256sum -c SHA256SUMS.txt`.
+
+          ### Highlights
+
+          - Extracts German invoices (*Eingangsrechnungen*), Sparkasse/Volksbank `S`/`H` bank statements (*Kontoauszüge*), receipts and hospitality receipts (*Kassenbons* / *Bewirtungsbelege* with handwritten tips), and DATEV payroll slips (*Lohnabrechnungen*), while abstaining cleanly on non-booking documents (`doc_type: "other"`).
+          - Deterministic arithmetic and ISO 13616 Mod-97 IBAN verification writing `beleg-ocr:verified` or `beleg-ocr:check` tags plus structured notes.
+          - Disables Qwen3.5 thinking mode (`--reasoning-budget 0` and `chat_template_kwargs: {"enable_thinking": false}`) and uses `BELEG_OCR_PAPERLESS_URL` so Paperless-ngx's external `PAPERLESS_URL` CSRF setting is never affected.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/paperless-beleg-ocr-${TAG}.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${TAG}" --notes-file "${notes_file}"
+          else
+            gh release create "${TAG}" \
+              "dist/paperless-beleg-ocr-${TAG}.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              --title "paperless-beleg-ocr ${TAG}" \
+              --notes-file "${notes_file}"
+          fi

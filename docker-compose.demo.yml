@@ -1,0 +1,111 @@
+# Self-contained 2-minute sandbox for evaluating Paperless-ngx + klaracase/beleg-ocr-0.8b
+# without touching an existing production Paperless-ngx instance.
+#
+# Quickstart:
+#   1. docker compose -f docker-compose.demo.yml up -d
+#   2. Create an API token for the demo admin user:
+#        docker compose -f docker-compose.demo.yml exec webserver \
+#          python3 manage.py drf_create_token "${PAPERLESS_ADMIN_USER:-admin}"
+#   3. Set PAPERLESS_TOKEN=<token> in your shell or .env and re-run step 1.
+#   4. Open http://127.0.0.1:8000 (default login: admin / demo-paperless-local)
+#      and drop a German invoice or receipt into ./demo-consume/ (or upload in the UI).
+#
+# Clean teardown (removes sandbox containers and volumes):
+#   docker compose -f docker-compose.demo.yml down -v
+
+services:
+  broker:
+    image: docker.io/library/redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - demo_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  beleg-ocr-init:
+    image: ${BELEG_OCR_IMAGE:-ghcr.io/klaracase/paperless-beleg-ocr:v0.1.0}
+    command: ["install", "/scripts"]
+    restart: "no"
+    volumes:
+      - beleg_ocr_scripts:/scripts
+
+  beleg-ocr:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    environment:
+      LLAMA_CACHE: /root/.cache/llama.cpp
+    command:
+      - --hf-repo
+      - ${BELEG_OCR_HF_REPO:-klaracase/beleg-ocr-0.8b:Q4_K_M}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --threads
+      - ${BELEG_OCR_THREADS:-4}
+      - --ctx-size
+      - ${BELEG_OCR_CTX_SIZE:-8192}
+      - --reasoning-budget
+      - "0"
+      - --parallel
+      - "1"
+    volumes:
+      - beleg_ocr_cache:/root/.cache/llama.cpp
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  webserver:
+    image: ghcr.io/paperless-ngx/paperless-ngx:latest
+    restart: unless-stopped
+    depends_on:
+      broker:
+        condition: service_healthy
+      beleg-ocr-init:
+        condition: service_completed_successfully
+      beleg-ocr:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${PAPERLESS_PORT:-8000}:8000"
+    volumes:
+      - demo_paperless_data:/usr/src/paperless/data
+      - demo_paperless_media:/usr/src/paperless/media
+      - ./demo-consume:/usr/src/paperless/consume
+      - ./demo-export:/usr/src/paperless/export
+      - beleg_ocr_scripts:/usr/src/paperless/scripts/beleg-ocr:ro
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_SECRET_KEY: ${PAPERLESS_SECRET_KEY:-local-demo-only-change-before-exposing}
+      PAPERLESS_ADMIN_USER: ${PAPERLESS_ADMIN_USER:-admin}
+      PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:-demo-paperless-local}
+      PAPERLESS_ADMIN_MAIL: ${PAPERLESS_ADMIN_MAIL:-admin@localhost}
+      PAPERLESS_OCR_LANGUAGE: ${PAPERLESS_OCR_LANGUAGE:-deu+eng}
+      PAPERLESS_TIME_ZONE: ${PAPERLESS_TIME_ZONE:-Europe/Berlin}
+      PAPERLESS_POST_CONSUME_SCRIPT: /usr/src/paperless/scripts/beleg-ocr/post_consume.sh
+      BELEG_OCR_URL: ${BELEG_OCR_URL:-http://beleg-ocr:8080/v1}
+      BELEG_OCR_MODEL: ${BELEG_OCR_MODEL:-beleg-ocr-0.8b}
+      BELEG_OCR_PAPERLESS_URL: ${BELEG_OCR_PAPERLESS_URL:-http://127.0.0.1:8000}
+      PAPERLESS_TOKEN: ${PAPERLESS_TOKEN:-}
+      BELEG_OCR_DRY_RUN: ${BELEG_OCR_DRY_RUN:-false}
+      BELEG_OCR_OVERWRITE: ${BELEG_OCR_OVERWRITE:-false}
+      BELEG_OCR_CREATE_ENTITIES: ${BELEG_OCR_CREATE_ENTITIES:-true}
+      BELEG_OCR_LOCALE: ${BELEG_OCR_LOCALE:-de}
+      BELEG_OCR_DOC_CLASS_TAGS: ${BELEG_OCR_DOC_CLASS_TAGS:-false}
+      BELEG_OCR_ADD_NOTE: ${BELEG_OCR_ADD_NOTE:-true}
+      BELEG_OCR_MAX_PAGES: ${BELEG_OCR_MAX_PAGES:-5}
+      BELEG_OCR_DPI: ${BELEG_OCR_DPI:-180}
+      BELEG_OCR_MAX_IMAGE_EDGE: ${BELEG_OCR_MAX_IMAGE_EDGE:-1600}
+      BELEG_OCR_TIMEOUT_SECONDS: ${BELEG_OCR_TIMEOUT_SECONDS:-180}
+
+volumes:
+  demo_redis_data:
+  demo_paperless_data:
+  demo_paperless_media:
+  beleg_ocr_cache:
+  beleg_ocr_scripts:

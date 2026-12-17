@@ -1,0 +1,88 @@
+# Zero-clone GHCR drop-in Docker Compose override for Paperless-ngx + klaracase/beleg-ocr-0.8b.
+#
+# Place next to your existing Paperless-ngx docker-compose.yml (or pass with
+# `docker compose -f docker-compose.yml -f docker-compose.override.yml up -d`).
+#
+# How it works:
+#   1. `beleg-ocr-init` copies the stdlib-only post_consume.sh hook and Python modules
+#      into the shared `beleg_ocr_scripts` volume and exits (zero git clone, zero pip install).
+#   2. `beleg-ocr` runs `klaracase/beleg-ocr-0.8b:Q4_K_M` (711 MiB total, CPU-only, ~1.5 GB RAM)
+#      on the internal Docker network only (no public ports exposed).
+#   3. `webserver` mounts `beleg_ocr_scripts` read-only and triggers post_consume.sh on consume.
+#
+# Note: BELEG_OCR_PAPERLESS_URL defaults to http://127.0.0.1:8000 so it never collides
+# with Paperless-ngx's own external PAPERLESS_URL setting (CSRF / external links).
+
+services:
+  beleg-ocr-init:
+    image: ${BELEG_OCR_IMAGE:-ghcr.io/klaracase/paperless-beleg-ocr:v0.1.0}
+    command: ["install", "/scripts"]
+    restart: "no"
+    volumes:
+      - beleg_ocr_scripts:/scripts
+
+  beleg-ocr:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    environment:
+      LLAMA_CACHE: /root/.cache/llama.cpp
+    command:
+      - --hf-repo
+      - ${BELEG_OCR_HF_REPO:-klaracase/beleg-ocr-0.8b:Q4_K_M}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --threads
+      - ${BELEG_OCR_THREADS:-4}
+      - --ctx-size
+      - ${BELEG_OCR_CTX_SIZE:-8192}
+      - --reasoning-budget
+      - "0"
+      - --parallel
+      - "1"
+    volumes:
+      - beleg_ocr_cache:/root/.cache/llama.cpp
+    # Optional: uncomment to expose llama-server on localhost only (for host backfill CLI or web UI)
+    # ports:
+    #   - "127.0.0.1:8080:8080"
+    # Optional: for NVIDIA GPU acceleration, switch image to
+    # `ghcr.io/ggml-org/llama.cpp:server-cuda`, add `- --n-gpu-layers` / `99` to command,
+    # and enable GPU reservation under deploy.resources.
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  webserver:
+    # Wait for script volume population; start immediately while first 711 MiB weight download runs.
+    depends_on:
+      beleg-ocr-init:
+        condition: service_completed_successfully
+      beleg-ocr:
+        condition: service_started
+    volumes:
+      - beleg_ocr_scripts:/usr/src/paperless/scripts/beleg-ocr:ro
+    environment:
+      PAPERLESS_POST_CONSUME_SCRIPT: /usr/src/paperless/scripts/beleg-ocr/post_consume.sh
+      BELEG_OCR_URL: ${BELEG_OCR_URL:-http://beleg-ocr:8080/v1}
+      BELEG_OCR_MODEL: ${BELEG_OCR_MODEL:-beleg-ocr-0.8b}
+      BELEG_OCR_PAPERLESS_URL: ${BELEG_OCR_PAPERLESS_URL:-http://127.0.0.1:8000}
+      PAPERLESS_TOKEN: ${PAPERLESS_TOKEN:-}
+      BELEG_OCR_DRY_RUN: ${BELEG_OCR_DRY_RUN:-false}
+      BELEG_OCR_OVERWRITE: ${BELEG_OCR_OVERWRITE:-false}
+      BELEG_OCR_CREATE_ENTITIES: ${BELEG_OCR_CREATE_ENTITIES:-true}
+      BELEG_OCR_LOCALE: ${BELEG_OCR_LOCALE:-de}
+      BELEG_OCR_TAG_FILTER: ${BELEG_OCR_TAG_FILTER:-}
+      BELEG_OCR_DOC_CLASS_TAGS: ${BELEG_OCR_DOC_CLASS_TAGS:-false}
+      BELEG_OCR_ADD_NOTE: ${BELEG_OCR_ADD_NOTE:-true}
+      BELEG_OCR_MAX_PAGES: ${BELEG_OCR_MAX_PAGES:-5}
+      BELEG_OCR_DPI: ${BELEG_OCR_DPI:-180}
+      BELEG_OCR_MAX_IMAGE_EDGE: ${BELEG_OCR_MAX_IMAGE_EDGE:-1600}
+      BELEG_OCR_TIMEOUT_SECONDS: ${BELEG_OCR_TIMEOUT_SECONDS:-180}
+
+volumes:
+  beleg_ocr_cache:
+  beleg_ocr_scripts:
