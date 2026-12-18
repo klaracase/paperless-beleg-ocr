@@ -246,7 +246,7 @@ Documents that pass every check receive `beleg-ocr:verified`; any discrepancy se
 
 - **100% offline data sovereignty:** After the one-time `711 MiB` model download from Hugging Face into `beleg_ocr_cache`, zero document bytes, metadata, or requests ever leave your host.
 - **No public ports by default:** In `docker-compose.override.yml`, `beleg-ocr` listens only on the internal Docker Compose network.
-- **Verified benchmark baseline:** On the held-out split (`DE rows 2900-2959`, 0 overlapping documents with training) of [`keyvan-ai/belegbench`](https://huggingface.co/datasets/keyvan-ai/belegbench) (Apache-2.0), the standalone `klaracase/beleg-ocr-0.8b` (`Q4_K_M`, 711 MiB) model reaches `86.7%` (`52/60`) booking-ready JSON offline on CPU. Full reproducible scorers live in [`klaracase/beleg-ocr`](https://github.com/klaracase/beleg-ocr).
+- **Verified benchmark baseline:** On the held-out split (60 invoices, `de_02900` to `de_03022`, 0 overlapping documents with training) of [`keyvan-ai/belegbench`](https://huggingface.co/datasets/keyvan-ai/belegbench) (Apache-2.0), the standalone `klaracase/beleg-ocr-0.8b` (`Q4_K_M`, 711 MiB) model reaches `86.7%` (`52/60`) booking-ready JSON offline (measured with the integrated graphics of an AMD Ryzen 9 7940HS). Full reproducible scorers live in [`klaracase/beleg-ocr`](https://github.com/klaracase/beleg-ocr).
 - **Cost:** `0.00 EUR/page` and `0` credits. No klaracase account or klaracase API token is required.
 
 ## What Was Tested
